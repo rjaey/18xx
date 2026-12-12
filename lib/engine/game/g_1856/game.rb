@@ -920,7 +920,7 @@ module Engine
         def player_value(player)
           # At the end of the game share values of corporations are reduced by $10 / share / loan left
           # so we can sum (# loans in corp) across corp holdings for the player
-          player.value - player.shares.sum { |s| s.percent * s.corporation.loans.count }
+          super - player.shares.sum { |s| s.percent * s.corporation.loans.count }
         end
 
         # Nationalization Methods
@@ -1106,7 +1106,7 @@ module Engine
 
         def float_national
           national.float!
-          @stock_market.set_par(national, calculate_national_price)
+          par_corporation(national, calculate_national_price)
         end
 
         # Handles the share exchange in nationalization

@@ -446,6 +446,10 @@ module Engine
           redef_const(:TILE_LAYS, [{ lay: true, upgrade: true, cost: 0 }])
           redef_const(:EBUY_DEPOT_TRAIN_MUST_BE_CHEAPEST, true)
           redef_const(:REMOVE_UNUSED_RESERVATIONS, false)
+          redef_const(:HOME_TOKEN_TIMING, :operate)
+          redef_const(:STATUS_TEXT, {}.freeze)
+          redef_const(:CERT_LIMIT_INCLUDES_PRIVATES, true)
+          redef_const(:TILE_UPGRADES_MUST_USE_MAX_EXITS, [].freeze)
 
           if game_capitalization == :incremental
             ######################################################
@@ -809,7 +813,7 @@ module Engine
         def player_value(player)
           return super unless respond_to?("map_#{cmap_name}_player_value")
 
-          send("map_#{cmap_name}_player_value", player)
+          send("map_#{cmap_name}_player_value", super)
         end
 
         def rust?(train, purchased_train)
@@ -877,7 +881,7 @@ module Engine
 
         # mostly borrowed from 1867
         def convert(player, corporation, minor)
-          @stock_market.set_par(corporation, minor.share_price)
+          par_corporation(corporation, minor.share_price)
           share = corporation.shares.first
           @share_pool.buy_shares(player, share.to_bundle, exchange: :free)
 
@@ -902,7 +906,7 @@ module Engine
             sp.price <= (minor_a.share_price.price + minor_b.share_price.price)
           end
 
-          @stock_market.set_par(corporation, new_price)
+          par_corporation(corporation, new_price)
           share = corporation.shares.first
           @share_pool.buy_shares(player, share.to_bundle, exchange: :free)
 

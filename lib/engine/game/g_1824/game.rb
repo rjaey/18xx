@@ -44,6 +44,7 @@ module Engine
 
         # Differ from 1837, rule VII.5, bullet 1: placed when first operating
         HOME_TOKEN_TIMING = :operate
+        STOCK_MARKET_TOKEN_TIMING = :par
 
         # SELL_BUY_ORDER, same as 1837 (:sell_buy), see Rule VI.1 bullet 4
         # SELL_AFTER, same as 1837 (:operate), see Rule VI.8
@@ -92,10 +93,8 @@ module Engine
           'MINOR COMPANY'
         end
 
-        # Need to handle special valuation of some minors, and also handle debt
-        def player_value(player)
-          shares_valuation = player.shares.select { |s| s.corporation.ipoed }.sum { |s| player_share_valuation(s) }
-          player.cash + shares_valuation + player.companies.sum(&:value) - player.debt
+        def player_shares_value(player)
+          player.shares.select { |s| s.corporation.ipoed }.sum { |s| player_share_valuation(s) }
         end
 
         def player_share_valuation(share)
@@ -122,20 +121,12 @@ module Engine
           self.class::TRAINS.dup.deep_freeze
         end
 
-        # Modified base version as the number of trains vary between player count and variant
-        def init_train_handler
-          train_count_map = num_trains_map
-          trains = game_trains.flat_map do |train|
-            Array.new(train_count_map[train[:name]]) do |index|
-              Train.new(**train, index: index)
-            end
-          end
-
-          G1824::Depot.new(trains, self)
-        end
-
         def num_trains_map
           self.class::TRAIN_COUNT_STANDARD
+        end
+
+        def num_trains(train)
+          num_trains_map[train[:name]]
         end
 
         def init_companies(players)
@@ -355,7 +346,7 @@ module Engine
             # Rule X.1, bullet 3: Do not use UG in two player game (it is closed)
             next if national.closed?
 
-            stock_market.set_par(national, share_price)
+            par_corporation(national, share_price)
             national.ipoed = true
           end
         end
@@ -612,7 +603,7 @@ module Engine
           regional_railway = get_associated_regional_railway(minor)
           regional_railway.ipoed = true
           share_price = stock_market.par_prices.find { |s| s.price == price / 2 }
-          stock_market.set_par(regional_railway, share_price)
+          par_corporation(regional_railway, share_price)
           association = "the associated Regional Railway of #{id}"
           log << "#{regional_railway.name} (#{association}) pars at #{format_currency(share_price.price)}."
         end

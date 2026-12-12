@@ -1334,7 +1334,7 @@ module Engine
         def setup_corporation_prices
           @corporations.each do |corporation|
             price = @stock_market.par_prices.find { |p| p.price == CORPORATION_PRICES[corporation.id] }
-            @stock_market.set_par(corporation, price)
+            par_corporation(corporation, price)
             corporation.share_price.corporations.delete(corporation)
             corporation.ipoed = true
             corporation.ipo_shares.each { |share| share.buyable = false }

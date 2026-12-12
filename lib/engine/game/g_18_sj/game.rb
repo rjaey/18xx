@@ -832,7 +832,7 @@ module Engine
           @log << "#{operator_for_edelsward_requisition.name} selects #{requisited.name} to be requisited by #{@edelsward.name}"
           shares = requisited.ipo_shares
           @share_pool.transfer_shares(Engine::ShareBundle.new(shares), @edelsward, price: 0)
-          @stock_market.set_par(requisited, @stock_market.par_prices.find { |p| p.price == 67 })
+          par_corporation(requisited, @stock_market.par_prices.find { |p| p.price == 67 })
 
           # Give the company free tile lays.
           ability = Engine::Ability::TileLay.new(type: 'tile_lay', tiles: [], hexes: [], closed_when_used_up: false,
@@ -881,12 +881,12 @@ module Engine
 
         def operator_for_edelsward_corporation
           # The player to act as bot during OR has the highest value (with nearest to PD as tie breaker)
-          @players.reject { |p| bot_player?(p) }.min_by { |p| [-p.value, @players.index(p)] }
+          @players.reject { |p| bot_player?(p) }.min_by { |p| [-player_value(p), @players.index(p)] }
         end
 
         def operator_for_edelsward_requisition
           # The player to select requisition has the lowest value (with nearest to PD as tie breaker)
-          @players.reject { |p| bot_player?(p) }.min_by { |p| [p.value, @players.index(p)] }
+          @players.reject { |p| bot_player?(p) }.min_by { |p| [player_value(p), @players.index(p)] }
         end
 
         def gkb_bonuses_details(route)

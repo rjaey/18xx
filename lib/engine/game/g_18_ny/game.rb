@@ -842,9 +842,9 @@ module Engine
           super
         end
 
-        def remove_train(train)
+        def remove_train(train, exported: false)
           owner = train.owner
-          super
+          super(train, exported: exported)
           return unless owner&.corporation?
 
           remove_connection_bonus_ability(owner) if owner.trains.size.zero? && current_entity != owner
@@ -1134,7 +1134,7 @@ module Engine
           @log << '-- Event: NYC forms --'
           nyc_corporation.floatable = true
           nyc_corporation.float_percent = 10
-          @stock_market.set_par(nyc_corporation, nyc_formation_share_price)
+          par_corporation(nyc_corporation, nyc_formation_share_price)
           nyc_corporation.ipoed = true
           @nyc_formed = true
         end

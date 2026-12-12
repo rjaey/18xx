@@ -114,8 +114,8 @@ module Engine
           '4H' => 3,
           '6H' => 3,
           '5E' => 2,
-          '6E' => 10,
-          '5D' => 5,
+          '6E' => 'unlimited',
+          '5D' => 'unlimited',
         }.freeze
         GREY_TRAINS = %w[6E 5M 5D].freeze
 
@@ -134,8 +134,6 @@ module Engine
             train_6h.delete(:obsolete_on) # Wounded on second grey train, handled in code
             train_6h[:events] = [{ 'type' => 'blue_privates_available' }]
             train_6e[:events] = [{ 'type' => 'privates_close2' }]
-            train_6e[:price] = 700
-            train_6e[:variants][0][:price] = 600
             train_5d[:available_on] = '6'
           end
           @game_trains

@@ -16,6 +16,13 @@ module Engine
             end
           end
 
+          def track_action(action, corporation, player_action = true)
+            @round.turns_since_last_purchase = 0 if action.type == 'buy_shares'
+            @round.last_to_act = action.entity.player if action.type == 'buy_shares'
+            @round.current_actions << action if player_action
+            @round.players_history[action.entity.player][corporation] << action
+          end
+
           def can_buy?(entity, bundle)
             if bundle&.owner&.player?
               return false unless can_nationalize?(entity, bundle.corporation)
@@ -34,6 +41,17 @@ module Engine
             # Ignore the order for PR: We cannot use the same logic we use for the other corporations, because the very first
             # share - the president - is reserved. If we used the same logic, no PR share could ever be bought
             true
+          end
+
+          def can_dump?(entity, bundle)
+            president_share = bundle.presidents_share
+            return true unless president_share
+
+            # bundles containing the pres share can only be sold if another player would become the president and thus
+            # receive the pres share from the market
+            sh = bundle.corporation.player_share_holders(corporate: true)
+            next_highest = (sh.reject { |k, _| k == entity }.values.max || 0)
+            next_highest > (entity.percent_of(bundle.corporation) - bundle.percent) && next_highest >= president_share.percent
           end
 
           def allow_president_change?(corporation)
