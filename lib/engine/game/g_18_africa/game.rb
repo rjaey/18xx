@@ -14,6 +14,7 @@ require_relative 'step/track'
 require_relative 'step/corporate_stock'
 require_relative 'step/concession_auction'
 require_relative 'step/assign_concession'
+require_relative 'step/token'
 require_relative 'step/priority_deal'
 require_relative '../base'
 
@@ -671,6 +672,18 @@ module Engine
           @log << "#{user.name} uses the ability of #{company.name}"
         end
 
+        def upgrade_cost(tile, hex, entity, spender)
+          cost = super
+          return cost if !@round.respond_to?(:free_river) || !@round.free_river
+
+          river = tile.upgrades.select(&:water?).sum(&:cost)
+          return cost unless river.positive?
+
+          @round.free_river = false
+          use_private_ability!('P4', entity)
+          cost - river
+        end
+
         CONCESSION_NAMES = {
           'MINERALS' => 'Minerals',
           'DATES' => 'Dates',
@@ -916,8 +929,20 @@ module Engine
         end
 
         def player_value(player)
-          player.cash + player.companies.sum(&:value) +
-            player.shares.sum { |s| s.num_shares * share_value_for_score(s.corporation) }
+          value = player.cash + player.companies.sum(&:value) +
+                  player.shares.sum { |s| s.num_shares * share_value_for_score(s.corporation) }
+          value -= 100 * player.companies.count { |c| c.type == :concession } if @optional_rules.include?(:concessions_penalty)
+          value
+        end
+
+        def two_player_auction_swap
+          return if !@optional_rules.include?(:two_player_auction) || @players.size != 2
+
+          @auction_cards.sort_by! { rand }
+          returned = @auction_cards.shift(8)
+          @bank_deck = (@bank_deck + returned).sort_by { rand }
+          @auction_cards.concat(@bank_deck.shift(8))
+          @log << '8 discarded cards are shuffled back into the Bank Deck and replaced by 8 cards from it'
         end
 
         def share_value_for_score(corporation)
@@ -1129,7 +1154,7 @@ module Engine
             G18Africa::Step::AssignConcession,
             Engine::Step::HomeToken,
             G18Africa::Step::Track,
-            Engine::Step::Token,
+            G18Africa::Step::Token,
             Engine::Step::Route,
             G18Africa::Step::Dividend,
             G18Africa::Step::BuyTrain,
@@ -1231,9 +1256,21 @@ module Engine
           @companies.concat(share_cards)
 
           deck = (share_cards + privates).sort_by { rand }
+          @players.each { |player| player.hand = [] }
+
+          if @optional_rules.include?(:simpson)
+            directors = deck.select { |c| c.type == :director }.sort_by { rand }
+            @players.each do |player|
+              director = directors.shift
+              deck.delete(director)
+              player.hand << director
+            end
+            deck = deck.sort_by { rand }
+          end
+
           @dealt_hands = {}
           @players.each do |player|
-            player.hand = deck.shift(CERTS_DEALT[@players.size])
+            player.hand.concat(deck.shift(CERTS_DEALT[@players.size] - player.hand.size))
             @dealt_hands[player] = player.hand.dup
             sort_hand!(player)
           end

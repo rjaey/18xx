@@ -9,20 +9,64 @@ module Engine
         class Track < Engine::Step::Track
           HALTING_TILES = %w[3 7].freeze
 
+          FIFTH_LAY = { lay: true, upgrade: false, cost: 0, upgrade_cost: 0, cannot_reuse_same_hex: false }.freeze
+          SECOND_UPGRADE = { lay: false, upgrade: true, cost: 0, upgrade_cost: 0, cannot_reuse_same_hex: false }.freeze
+
           def round_state
-            super.merge(last_laid_hex: nil, track_halted: false)
+            super.merge(last_laid_hex: nil, track_halted: false, free_river: false)
           end
 
           def setup
             super
             @round.last_laid_hex = nil
             @round.track_halted = false
+            @round.free_river = false
+          end
+
+          def actions(entity)
+            actions = super
+            return actions if actions.empty? || !free_river_available?(entity)
+
+            actions + ['choose']
           end
 
           def can_lay_tile?(entity)
             return false if @round.track_halted
 
             super
+          end
+
+          def get_tile_lay(entity)
+            tile_lay = super
+            return tile_lay if tile_lay && (tile_lay[:lay] || tile_lay[:upgrade])
+
+            corporation = get_tile_lay_corporation(entity)
+            if @round.upgraded_track
+              return SECOND_UPGRADE.dup if @round.num_upgraded_track == 1 && @game.private_usable?(corporation, 'P3')
+            elsif tile_lay_index == 4 && @game.private_usable?(corporation, 'P2')
+              return FIFTH_LAY.dup
+            end
+            tile_lay
+          end
+
+          def free_river_available?(entity)
+            !@round.free_river && @game.private_usable?(entity, 'P4')
+          end
+
+          def choice_available?(entity)
+            free_river_available?(entity)
+          end
+
+          def choice_name
+            'Jamieson Tropical Timber'
+          end
+
+          def choices
+            { 'free_river' => 'The next river crossing is free' }
+          end
+
+          def process_choose(_action)
+            @round.free_river = true
           end
 
           def available_hex(entity, hex)
@@ -62,12 +106,16 @@ module Engine
             home_lay = home_tile_lay?(entity, hex, tile)
             reachable_before = reachable_cities(entity)
             had_town = !hex.tile.towns.empty?
+            fifth_lay = @round.num_laid_track == 4
+            second_upgrade = @round.upgraded_track
             tile.rotate!(action.rotation)
             city_map = hex.city_map_for(tile)
 
             @home_lay = home_lay
             lay_tile_action(action)
             @home_lay = false
+            @game.use_private_ability!('P2', entity) if fifth_lay
+            @game.use_private_ability!('P3', entity) if second_upgrade
             @round.last_laid_hex = hex
             @game.remap_connected_cities(hex, city_map)
             @game.check_connection_bonus(entity, hex, town_upgrade: had_town && !tile.cities.empty?)
