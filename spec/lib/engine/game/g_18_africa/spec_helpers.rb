@@ -62,4 +62,20 @@ module G18AfricaSpecHelpers
       corporation_ids.all? { |id| g.corporation_by_id(id) }
     end
   end
+
+  def rotation_for(corporation, hex, tile, exits)
+    (0..5).find do |r|
+      tile.rotate!(r)
+      exits.all? { |e| tile.exits.include?(e) } && step.legal_tile_rotation?(corporation, hex, tile)
+    end
+  end
+
+  def lay(corporation, hex_id, tile_name, exits)
+    hex = game.hex_by_id(hex_id)
+    tile = game.tiles.find { |t| t.name == tile_name }
+    rotation = rotation_for(corporation, hex, tile, exits)
+    raise "no legal rotation of #{tile_name} on #{hex_id} with exits #{exits}" unless rotation
+
+    process('lay_tile', corporation, hex: hex_id, tile: tile.id, rotation: rotation)
+  end
 end
