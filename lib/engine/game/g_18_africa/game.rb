@@ -12,6 +12,9 @@ require_relative 'step/dividend'
 require_relative 'step/buy_train'
 require_relative 'step/track'
 require_relative 'step/corporate_stock'
+require_relative 'step/concession_auction'
+require_relative 'step/assign_concession'
+require_relative 'step/priority_deal'
 require_relative '../base'
 
 module Engine
@@ -22,7 +25,7 @@ module Engine
         include Entities
         include Map
 
-        attr_reader :bank_deck, :bank_discard, :auction_cards
+        attr_reader :bank_deck, :bank_discard, :auction_cards, :concession_right
 
         PLAYER_CLASS = G18Africa::Player
         CORPORATION_CLASS = G18Africa::Corporation
@@ -198,6 +201,7 @@ module Engine
           setup_corporation_prices
           create_bonds
           deal_cards
+          create_concessions
         end
 
         def setup
@@ -434,6 +438,17 @@ module Engine
         end
 
         def new_stock_round
+          if stock_round_number == 1 && !@concessions_auctioned
+            @concessions_auctioned = true
+            @log << '-- Concession Auction --'
+            return Round::ConcessionAuction.new(self, [G18Africa::Step::ConcessionAuction])
+          end
+
+          if stock_round_number >= 1 && @priority_offered_for != stock_round_number && private_usable?(nil, 'P6')
+            @priority_offered_for = stock_round_number
+            return Round::PriorityDeal.new(self, [G18Africa::Step::PriorityDeal])
+          end
+
           @stock_round_number = stock_round_number + 1
           super
         end
@@ -631,7 +646,88 @@ module Engine
         end
 
         def route_bonuses(route)
-          transcontinental_bonuses(route)
+          transcontinental_bonuses(route) + concession_bonuses(route)
+        end
+
+        def private_usable?(corporation, sym)
+          company = company_by_id(sym)
+          return false if !company || company.closed? || used_private_ability?(sym)
+
+          owner = company.owner
+          return owner&.player? && !owner.bankrupt if corporation.nil?
+          return false if sym == 'P6'
+
+          owner == corporation || (owner&.player? && corporation.player == owner)
+        end
+
+        def used_private_ability?(sym)
+          (@used_private_abilities || []).include?(sym)
+        end
+
+        def use_private_ability!(sym, user)
+          @used_private_abilities = (@used_private_abilities || []) + [sym]
+          company = company_by_id(sym)
+          company.desc = 'Ability used.'
+          @log << "#{user.name} uses the ability of #{company.name}"
+        end
+
+        CONCESSION_NAMES = {
+          'MINERALS' => 'Minerals',
+          'DATES' => 'Dates',
+          'GAS' => 'Natural Gas',
+          'OIL' => 'Oil',
+          'COPPER' => 'Copper',
+          'COTTON' => 'Cotton',
+          'GOLD' => 'Gold',
+        }.freeze
+
+        def concession_data(concession)
+          CONCESSIONS[concession.id.delete_prefix('C_')]
+        end
+
+        def concessions_available
+          @concessions.select { |c| c.owner.nil? && !c.closed? }
+        end
+
+        def award_concession(player, concession)
+          concession.owner = player
+          player.companies << concession
+          @log << "#{player.name} takes the #{concession.name}"
+        end
+
+        def remove_last_concession
+          concessions_available.each do |concession|
+            concession.close!
+            @log << "The #{concession.name} is removed from the game"
+          end
+        end
+
+        def can_run_concession?(corporation, concession)
+          return false if corporation.trains.empty?
+
+          data = concession_data(concession)
+          hexes = graph_for_entity(corporation).connected_hexes(corporation)
+          hexes.key?(hex_by_id(data[:commodity])) && data[:ports].any? { |port| hexes.key?(hex_by_id(port)) }
+        end
+
+        def assign_concession(corporation, concession)
+          owner = concession.owner
+          owner.companies.delete(concession)
+          concession.owner = corporation
+          corporation.companies << concession
+          @log << "#{owner.name} assigns the #{concession.name} to #{corporation.name}"
+        end
+
+        def concession_bonus(route)
+          concession_bonuses(route).sum { |_, amount| amount }
+        end
+
+        def concession_bonuses(route)
+          hexes = route.all_hexes.map(&:id)
+          route.train.owner.companies.select { |c| c.type == :concession }.filter_map do |concession|
+            data = concession_data(concession)
+            [concession.name, data[:bonus]] if hexes.include?(data[:commodity]) && data[:ports].intersect?(hexes)
+          end
         end
 
         def transcontinental_bonuses(route)
@@ -913,6 +1009,8 @@ module Engine
         ROUND_TITLES = {
           'Draft' => 'Certificate Selection',
           'Auction' => 'Initial Auction',
+          'ConcessionAuction' => 'Concession Auction',
+          'PriorityDeal' => 'Priority Deal',
         }.freeze
 
         def round_description(name, round_number = nil)
@@ -923,6 +1021,8 @@ module Engine
           share: 'SHARE',
           director: "DIRECTOR'S CERTIFICATE",
           bond: 'GOVERNMENT BOND',
+          concession: 'CONCESSION',
+          concession_right: 'CONCESSION',
         }.freeze
 
         def company_header(company)
@@ -1006,6 +1106,8 @@ module Engine
             when Engine::Round::Draft
               @log << "-- #{round_description('Initial Auction', 1)} --"
               initial_auction_round
+            when Round::ConcessionAuction, Round::PriorityDeal
+              new_stock_round
             when Engine::Round::Auction
               give_priority_after_auction
               new_stock_round
@@ -1024,6 +1126,7 @@ module Engine
 
         def operating_round(round_num)
           Engine::Round::Operating.new(self, [
+            G18Africa::Step::AssignConcession,
             Engine::Step::HomeToken,
             G18Africa::Step::Track,
             Engine::Step::Token,
@@ -1137,6 +1240,29 @@ module Engine
           @bank_deck = deck
           @bank_discard = []
           @auction_cards = []
+        end
+
+        def create_concessions
+          @concessions = CONCESSIONS.map do |id, data|
+            ports = data[:ports].map { |hex| LOCATION_NAMES[hex] }.join(' or ')
+            Company.new(
+              sym: "C_#{id}",
+              name: "#{CONCESSION_NAMES[id]} Concession",
+              value: 0,
+              desc: "Route including #{LOCATION_NAMES[data[:commodity]]} and #{ports}: "\
+                    "+#{format_currency(data[:bonus])} per train",
+              type: :concession,
+              abilities: [{ type: 'assign_corporation', owner_type: 'player' }],
+            )
+          end
+          @concession_right = Company.new(
+            sym: 'CONCESSION_CHOICE',
+            name: 'Choice of a Concession',
+            value: 0,
+            desc: 'The highest bidder chooses one of the remaining Concessions.',
+            type: :concession_right,
+          )
+          @companies.concat(@concessions + [@concession_right])
         end
       end
     end

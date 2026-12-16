@@ -48,7 +48,21 @@ module G18AfricaSpecHelpers
     game.bank.spend(funds, corporation) if funds.positive?
   end
 
+  def play_concession_auction
+    while game.round.is_a?(Engine::Game::G18Africa::Round::ConcessionAuction)
+      if step.actions(current).include?('choose')
+        process('choose', current, choice: step.choices.keys.first)
+      elsif step.auctioning
+        process('pass', current)
+      else
+        process('bid', current, company: game.concession_right.id, price: 0)
+      end
+    end
+  end
+
   def advance
+    return play_concession_auction if game.round.is_a?(Engine::Game::G18Africa::Round::ConcessionAuction)
+
     process('pass', current)
   end
 
