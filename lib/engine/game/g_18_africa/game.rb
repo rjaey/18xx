@@ -8,7 +8,10 @@ require_relative 'player'
 require_relative 'step/card_selection'
 require_relative 'step/initial_auction'
 require_relative 'step/buy_sell_certificates'
+require_relative 'step/dividend'
+require_relative 'step/buy_train'
 require_relative 'step/track'
+require_relative 'step/corporate_stock'
 require_relative '../base'
 
 module Engine
@@ -50,7 +53,16 @@ module Engine
 
         MAX_DECK_PURCHASES = 3
 
+        ECONOMY_NAMES = { boom: 'Boom', recovery: 'Recovery', recession: 'Recession', depression: 'Depression' }.freeze
+        ECONOMY_CITY_DELTA = { boom: 20, recovery: 0, recession: -10, depression: -20 }.freeze
+        ECONOMY_TOWN_DELTA = { boom: 0, recovery: 0, recession: -10, depression: -20 }.freeze
+        BOND_PAYOUT = { boom: 10, recovery: 15, recession: 30, depression: 40 }.freeze
+        FIXED_RECOVERY_ORS = 2
+
         VARIABLE_CITY_DEFAULT = 20
+
+        ECONOMY_PROOF_TRAINS = %w[3+3T].freeze
+        TOWN_END_TRAINS = %w[3+3T 4+4+4T].freeze
 
         CAPITALIZATION = :incremental
         HOME_TOKEN_TIMING = :float
@@ -161,6 +173,13 @@ module Engine
             available_on: 'All',
           },
         ].freeze
+
+        def sell_train_to_bank(operator, train)
+          price = train.salvage
+          @bank.spend(price, operator)
+          @depot.reclaim_train(train)
+          @log << "#{operator.name} sells a #{train.name} train to the Bank for #{format_currency(price)}"
+        end
 
         def event_all_trains_available!
           @log << '-- The last 4E has been bought: all trains are now available --'
@@ -492,8 +511,175 @@ module Engine
           (@players.rotate(index + 1) + companies).find { |h| candidates.include?(h) }
         end
 
+        def bank_pool_certificates
+          @share_pool.shares.size + @bank.companies.count { |c| c.type == :private }
+        end
+
+        def economy
+          economy_for(operating_round_number)
+        end
+
+        def economy_for(or_number)
+          return :recovery if or_number <= FIXED_RECOVERY_ORS
+
+          case bank_pool_certificates
+          when 0 then :boom
+          when 1..2 then :recovery
+          when 3..6 then :recession
+          else :depression
+          end
+        end
+
+        def displayed_or_number
+          @round&.operating? ? operating_round_number : operating_round_number + 1
+        end
+
+        def displayed_economy
+          economy_for(displayed_or_number)
+        end
+
+        def economy_description
+          reason =
+            if displayed_or_number <= FIXED_RECOVERY_ORS
+              "fixed in ORs 1-#{FIXED_RECOVERY_ORS}"
+            else
+              "#{bank_pool_certificates} in Bank Pool"
+            end
+          "Economy: #{ECONOMY_NAMES[displayed_economy]} (#{reason})"
+        end
+
+        def round_phase_string
+          "#{super} - #{economy_description}"
+        end
+
+        def economy_name
+          ECONOMY_NAMES[economy]
+        end
+
+        def operating_round_number
+          @operating_round_number || 0
+        end
+
+        def new_operating_round(round_num = 1)
+          @operating_round_number = operating_round_number + 1
+          super
+        end
+
+        def payout_companies(ignore: [])
+          super
+          payout_bonds
+          depression_price_drop if economy == :depression
+        end
+
+        def payout_bonds
+          amount = BOND_PAYOUT[economy]
+          (@players + @corporations).each do |owner|
+            bonds = owner.companies.count { |c| c.type == :bond }
+            next if bonds.zero?
+
+            @bank.spend(amount * bonds, owner)
+            @log << "#{owner.name} collects #{format_currency(amount * bonds)} from #{bonds} Bond(s) "\
+                    "(#{economy_name})"
+          end
+        end
+
+        def depression_price_drop
+          @log << 'Depression: every Share Price marker moves back one space'
+          @corporations.select(&:floated?).each do |corporation|
+            old_price = corporation.share_price
+            @stock_market.move_left(corporation)
+            log_share_price(corporation, old_price)
+          end
+          close_corporations_in_close_cell!
+        end
+
         def variable_city?(stop)
           stop.city? && VARIABLE_CITY_MODIFIERS.key?(stop.hex.id)
+        end
+
+        def stop_value(stop, route, current_economy)
+          [stop.route_revenue(route.phase, route.train) + economy_delta(stop, route, current_economy), 0].max
+        end
+
+        def economy_delta(stop, route, current_economy)
+          delta = stop.city? ? ECONOMY_CITY_DELTA[current_economy] : ECONOMY_TOWN_DELTA[current_economy]
+          delta.negative? && ECONOMY_PROOF_TRAINS.include?(route.train.name) ? 0 : delta
+        end
+
+        def variable_city_value(stop, route, current_economy)
+          _, best = best_non_variable_city(route, current_economy)
+          best ? best + VARIABLE_CITY_MODIFIERS[stop.hex.id] : VARIABLE_CITY_DEFAULT
+        end
+
+        def best_non_variable_city(route, current_economy)
+          route.visited_stops
+               .select { |s| s.city? && !variable_city?(s) }
+               .map { |s| [s, stop_value(s, route, current_economy)] }
+               .max_by { |_, value| value }
+        end
+
+        def revenue_for(route, stops)
+          current_economy = economy
+          value = stops.sum do |stop|
+            variable_city?(stop) ? variable_city_value(stop, route, current_economy) : stop_value(stop, route, current_economy)
+          end
+          (value * (route.train.multiplier || 1)) + route_bonus(route)
+        end
+
+        def route_bonus(route)
+          route_bonuses(route).sum { |_, amount| amount }
+        end
+
+        def route_bonuses(route)
+          transcontinental_bonuses(route)
+        end
+
+        def transcontinental_bonuses(route)
+          hexes = route.all_hexes.map(&:id)
+          TRANSCONTINENTAL_BONUSES.filter_map do |bonus|
+            next unless (bonus[:hexes] - hexes).empty?
+
+            ["#{bonus[:hexes].map { |hex| LOCATION_NAMES[hex] }.join(' - ')} Transcontinental", bonus[:bonus]]
+          end
+        end
+
+        def revenue_str(route)
+          current_economy = economy
+          stops = route.stops.map { |stop| stop_revenue_str(stop, route, current_economy) }
+          str = "#{route.hexes.map(&:name).join('-')}: #{stops.join(', ')}"
+          multiplier = route.train.multiplier || 1
+          str += " x#{multiplier}" if multiplier > 1
+          route_bonuses(route).each { |name, amount| str += " + #{format_currency(amount)} #{name}" }
+          str
+        end
+
+        def stop_revenue_str(stop, route, current_economy)
+          name = stop.hex.location_name || stop.hex.name
+          if variable_city?(stop)
+            value = variable_city_value(stop, route, current_economy)
+            best, best_value = best_non_variable_city(route, current_economy)
+            return "#{name} #{format_currency(value)}" unless best
+
+            modifier = format_currency(VARIABLE_CITY_MODIFIERS[stop.hex.id])
+            return "#{name} #{format_currency(value)} (#{best.hex.location_name || best.hex.name} "\
+                   "#{format_currency(best_value)} + #{modifier})"
+          end
+
+          value = stop_value(stop, route, current_economy)
+          delta = economy_delta(stop, route, current_economy)
+          return "#{name} #{format_currency(value)}" if delta.zero?
+
+          sign = delta.positive? ? '+' : '-'
+          "#{name} #{format_currency(value)} (#{sign}#{format_currency(delta.abs)} #{ECONOMY_NAMES[current_economy]})"
+        end
+
+        def check_other(route)
+          visited = route.visited_stops
+          raise GameError, 'Route must include at least two Cities' if visited.count(&:city?) < 2
+          return if TOWN_END_TRAINS.include?(route.train.name)
+          return if visited.first.city? && visited.last.city?
+
+          raise GameError, 'Route must start and end in a City'
         end
 
         def yellow_town_to_city_upgrade?(from, to)
@@ -583,6 +769,145 @@ module Engine
               @log << "#{entity.name} receives a Connection Bonus of #{format_currency(amount)} for #{name}"
             end
           end
+        end
+
+        def after_end_of_operating_turn(operator)
+          super
+          return if !operator.corporation? || operator.closed?
+          return if !operator.managed? || !operator.trains.empty?
+
+          old_price = operator.share_price
+          2.times { @stock_market.move_left(operator) }
+          @log << "#{operator.name} is Managed and has no train"
+          log_share_price(operator, old_price)
+          close_corporations_in_close_cell!
+        end
+
+        def close_corporation(corporation, quiet: false)
+          corporation.companies.dup.each do |company|
+            corporation.companies.delete(company)
+            company.owner = @bank
+            @bank.companies << company
+          end
+          corporation.corporate_shares.dup.each do |share|
+            @share_pool.transfer_shares(share.to_bundle, @share_pool, allow_president_change: false)
+          end
+          @companies.select { |c| share_card?(c) && c.id.start_with?("#{corporation.id}_") }.each { |c| remove_card(c) }
+          super
+          clear_graph
+        end
+
+        def final_share_value(corporation)
+          corporation.share_price.price + share_value_additions(corporation).sum
+        end
+
+        def share_value_additions(corporation)
+          owned_shares = corporation.corporate_shares.sum { |s| s.corporation.share_price.price * s.num_shares }
+          owned_privates = corporation.companies.select { |c| c.type == :private }.sum(&:value)
+          trains = corporation.trains.sum(&:price)
+          [(owned_shares + owned_privates).div(10), trains.div(20)]
+        end
+
+        def status_str(corporation)
+          return unless corporation.floated?
+
+          holdings, trains = share_value_additions(corporation)
+          parts = [format_currency(corporation.share_price.price)]
+          parts << "#{format_currency(holdings)} holdings" if holdings.positive?
+          parts << "#{format_currency(trains)} trains" if trains.positive?
+          str = "Share value: #{format_currency(final_share_value(corporation))}"
+          parts.size > 1 ? "#{str} (#{parts.join(' + ')})" : str
+        end
+
+        def player_value(player)
+          player.cash + player.companies.sum(&:value) +
+            player.shares.sum { |s| s.num_shares * share_value_for_score(s.corporation) }
+        end
+
+        def share_value_for_score(corporation)
+          corporation.floated? ? final_share_value(corporation) : CORPORATION_PRICES[corporation.id]
+        end
+
+        def show_map_legend?
+          true
+        end
+
+        def map_legends
+          %i[economy_legend transcontinental_legend]
+        end
+
+        ECONOMY_POOL_RANGES = { boom: '0', recovery: '1-2', recession: '3-6', depression: '7+' }.freeze
+
+        def economy_delta_str(value)
+          return 'printed' if value.zero?
+
+          "#{value.positive? ? '+' : '-'}#{format_currency(value.abs)}"
+        end
+
+        def economy_legend(font_color, yellow, green, _brown, _gray, _red, action_processor: nil)
+          cell_style = {
+            border: '1px solid',
+            color: font_color,
+            'text-align': 'center',
+            'vertical-align': 'middle',
+            height: '28px',
+            padding: '0 0.5rem',
+          }
+          current = displayed_economy
+          highlight = { **cell_style, backgroundColor: yellow, color: 'black', 'font-weight': 'bold' }
+          header_style = { **cell_style, backgroundColor: green, color: 'black', 'font-weight': 'bold' }
+
+          rows = ECONOMY_NAMES.map do |level, name|
+            style = level == current ? highlight : cell_style
+            [ECONOMY_POOL_RANGES[level], name, economy_delta_str(ECONOMY_CITY_DELTA[level]),
+             economy_delta_str(ECONOMY_TOWN_DELTA[level]), format_currency(BOND_PAYOUT[level])]
+              .map { |text| { text: text, props: { style: style } } }
+          end
+          note_style = { **cell_style, 'text-align': 'left', 'font-size': '80%', padding: '0.2rem 0.5rem' }
+          notes = [
+            "#{economy_description}.",
+            'Shares and Privates in the Bank Pool count; Trains and Bonds do not.',
+            "ORs 1-#{FIXED_RECOVERY_ORS} are always played in Recovery.",
+            'Depression: every Share Price moves back one space at the start of an OR.',
+            'Values never drop below £0. 3+3T trains ignore Recession and Depression.',
+          ].map { |text| [{ text: text, props: { attrs: { colspan: 5 }, style: note_style } }] }
+
+          [
+            { style: { margin: '0.5rem 0 0.5rem 0', border: '1px solid', borderCollapse: 'collapse' } },
+            ['Bank Pool', 'Economy', 'Cities', 'Towns', 'Bonds'].map { |text| { text: text, props: { style: header_style } } },
+            *rows,
+            *notes,
+          ]
+        end
+
+        def transcontinental_legend(font_color, _yellow, green, _brown, _gray, _red, action_processor: nil)
+          cell_style = {
+            border: '1px solid',
+            color: font_color,
+            'font-weight': 'bold',
+            'text-align': 'center',
+            'vertical-align': 'middle',
+            height: '33px',
+            padding: '0 0.5rem',
+          }
+          rows = TRANSCONTINENTAL_BONUSES.map do |bonus|
+            route = bonus[:hexes].map { |hex| "#{LOCATION_NAMES[hex]} (#{hex})" }.join(' ⟷ ')
+            [
+              { text: route, props: { style: cell_style } },
+              { text: format_currency(bonus[:bonus]), props: { style: cell_style } },
+            ]
+          end
+
+          [
+            { style: { margin: '0.5rem 0 0.5rem 0', border: '1px solid', borderCollapse: 'collapse' } },
+            [
+              {
+                text: 'Transcontinental Routes',
+                props: { attrs: { colspan: 2 }, style: { **cell_style, backgroundColor: green, color: 'black' } },
+              },
+            ],
+            *rows,
+          ]
         end
 
         ROUND_TITLES = {
@@ -698,14 +1023,15 @@ module Engine
         end
 
         def operating_round(round_num)
-          Round::Operating.new(self, [
+          Engine::Round::Operating.new(self, [
             Engine::Step::HomeToken,
             G18Africa::Step::Track,
             Engine::Step::Token,
             Engine::Step::Route,
-            Engine::Step::Dividend,
-            Engine::Step::DiscardTrain,
-            Engine::Step::BuyTrain,
+            G18Africa::Step::Dividend,
+            G18Africa::Step::BuyTrain,
+            G18Africa::Step::CorporateSellShares,
+            G18Africa::Step::CorporateBuyShares,
           ], round_num: round_num)
         end
 
