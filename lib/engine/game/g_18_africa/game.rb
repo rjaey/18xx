@@ -13,6 +13,7 @@ require_relative 'step/buy_train'
 require_relative 'step/track'
 require_relative 'step/corporate_stock'
 require_relative 'step/concession_auction'
+require_relative 'step/assign_concession'
 require_relative '../base'
 
 module Engine
@@ -626,7 +627,7 @@ module Engine
         end
 
         def route_bonuses(route)
-          transcontinental_bonuses(route)
+          transcontinental_bonuses(route) + concession_bonuses(route)
         end
 
         def private_usable?(corporation, sym)
@@ -688,6 +689,34 @@ module Engine
           concessions_available.each do |concession|
             concession.close!
             @log << "The #{concession.name} is removed from the game"
+          end
+        end
+
+        def can_run_concession?(corporation, concession)
+          return false if corporation.trains.empty?
+
+          data = concession_data(concession)
+          hexes = graph_for_entity(corporation).connected_hexes(corporation)
+          hexes.key?(hex_by_id(data[:commodity])) && data[:ports].any? { |port| hexes.key?(hex_by_id(port)) }
+        end
+
+        def assign_concession(corporation, concession)
+          owner = concession.owner
+          owner.companies.delete(concession)
+          concession.owner = corporation
+          corporation.companies << concession
+          @log << "#{owner.name} assigns the #{concession.name} to #{corporation.name}"
+        end
+
+        def concession_bonus(route)
+          concession_bonuses(route).sum { |_, amount| amount }
+        end
+
+        def concession_bonuses(route)
+          hexes = route.all_hexes.map(&:id)
+          route.train.owner.companies.select { |c| c.type == :concession }.filter_map do |concession|
+            data = concession_data(concession)
+            [concession.name, data[:bonus]] if hexes.include?(data[:commodity]) && data[:ports].intersect?(hexes)
           end
         end
 
@@ -1094,6 +1123,7 @@ module Engine
 
         def operating_round(round_num)
           Engine::Round::Operating.new(self, [
+                G18Africa::Step::AssignConcession,
                 Engine::Step::HomeToken,
                 G18Africa::Step::Track,
                 Engine::Step::Token,
