@@ -14,6 +14,8 @@ require_relative 'step/track'
 require_relative 'step/corporate_stock'
 require_relative 'step/concession_auction'
 require_relative 'step/assign_concession'
+require_relative 'step/token'
+require_relative 'step/priority_deal'
 require_relative '../base'
 
 module Engine
@@ -431,6 +433,11 @@ module Engine
             return Round::ConcessionAuction.new(self, [G18Africa::Step::ConcessionAuction])
           end
 
+          if @turn > 1 && @priority_offered_for != @turn && private_usable?(nil, 'P6')
+            @priority_offered_for = @turn
+            return Round::PriorityDeal.new(self, [G18Africa::Step::PriorityDeal])
+          end
+
           super
         end
 
@@ -635,6 +642,9 @@ module Engine
           return false if !company || company.closed? || used_private_ability?(sym)
 
           owner = company.owner
+          return owner&.player? && !owner.bankrupt if corporation.nil?
+          return false if sym == 'P6'
+
           owner == corporation || (owner&.player? && corporation.player == owner)
         end
 
@@ -906,8 +916,20 @@ module Engine
         end
 
         def player_value(player)
-          player.cash + player.companies.sum(&:value) +
-            player.shares.sum { |s| s.num_shares * share_value_for_score(s.corporation) }
+          value = player.cash + player.companies.sum(&:value) +
+                  player.shares.sum { |s| s.num_shares * share_value_for_score(s.corporation) }
+          value -= 100 * player.companies.count { |c| c.type == :concession } if @optional_rules.include?(:concessions_penalty)
+          value
+        end
+
+        def two_player_auction_swap
+          return if !@optional_rules.include?(:two_player_auction) || @players.size != 2
+
+          @auction_cards.sort_by! { rand }
+          returned = @auction_cards.shift(8)
+          @bank_deck = (@bank_deck + returned).sort_by { rand }
+          @auction_cards.concat(@bank_deck.shift(8))
+          @log << '8 discarded cards are shuffled back into the Bank Deck and replaced by 8 cards from it'
         end
 
         def share_value_for_score(corporation)
@@ -1000,6 +1022,7 @@ module Engine
           'Draft' => 'Certificate Selection',
           'Auction' => 'Initial Auction',
           'ConcessionAuction' => 'Concession Auction',
+          'PriorityDeal' => 'Priority Deal',
         }.freeze
 
         def round_description(name, round_number = nil)
@@ -1103,7 +1126,7 @@ module Engine
             when Engine::Round::Draft
               @log << "-- #{round_description('Initial Auction', 1)} --"
               initial_auction_round
-            when Round::ConcessionAuction
+            when Round::ConcessionAuction, Round::PriorityDeal
               new_stock_round
             when Engine::Round::Auction
               give_priority_after_auction
@@ -1123,15 +1146,15 @@ module Engine
 
         def operating_round(round_num)
           Engine::Round::Operating.new(self, [
-                G18Africa::Step::AssignConcession,
-                Engine::Step::HomeToken,
-                G18Africa::Step::Track,
-                Engine::Step::Token,
-                Engine::Step::Route,
-                G18Africa::Step::Dividend,
-                G18Africa::Step::BuyTrain,
-                G18Africa::Step::CorporateSellShares,
-                G18Africa::Step::CorporateBuyShares,
+            G18Africa::Step::AssignConcession,
+            Engine::Step::HomeToken,
+            G18Africa::Step::Track,
+            G18Africa::Step::Token,
+            Engine::Step::Route,
+            G18Africa::Step::Dividend,
+            G18Africa::Step::BuyTrain,
+            G18Africa::Step::CorporateSellShares,
+            G18Africa::Step::CorporateBuyShares,
           ], round_num: round_num)
         end
 
@@ -1228,9 +1251,21 @@ module Engine
           @companies.concat(share_cards)
 
           deck = (share_cards + privates).sort_by { rand }
+          @players.each { |player| player.hand = [] }
+
+          if @optional_rules.include?(:simpson)
+            directors = deck.select { |c| c.type == :director }.sort_by { rand }
+            @players.each do |player|
+              director = directors.shift
+              deck.delete(director)
+              player.hand << director
+            end
+            deck = deck.sort_by { rand }
+          end
+
           @dealt_hands = {}
           @players.each do |player|
-            player.hand = deck.shift(CERTS_DEALT[@players.size])
+            player.hand.concat(deck.shift(CERTS_DEALT[@players.size] - player.hand.size))
             @dealt_hands[player] = player.hand.dup
             sort_hand!(player)
           end
