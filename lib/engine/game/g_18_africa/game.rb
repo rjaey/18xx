@@ -8,6 +8,8 @@ require_relative 'player'
 require_relative 'step/card_selection'
 require_relative 'step/initial_auction'
 require_relative 'step/buy_sell_certificates'
+require_relative 'step/dividend'
+require_relative 'step/buy_train'
 require_relative 'step/track'
 require_relative '../base'
 
@@ -171,6 +173,13 @@ module Engine
             available_on: 'All',
           },
         ].freeze
+
+        def sell_train_to_bank(operator, train)
+          price = train.salvage
+          @bank.spend(price, operator)
+          @depot.reclaim_train(train)
+          @log << "#{operator.name} sells a #{train.name} train to the Bank for #{format_currency(price)}"
+        end
 
         def event_all_trains_available!
           @log << '-- The last 4E has been bought: all trains are now available --'
@@ -775,6 +784,18 @@ module Engine
           end
         end
 
+        def after_end_of_operating_turn(operator)
+          super
+          return if !operator.corporation? || operator.closed?
+          return if !operator.managed? || !operator.trains.empty?
+
+          old_price = operator.share_price
+          2.times { @stock_market.move_left(operator) }
+          @log << "#{operator.name} is Managed and has no train"
+          log_share_price(operator, old_price)
+          close_corporations_in_close_cell!
+        end
+
         def close_corporation(corporation, quiet: false)
           corporation.companies.dup.each do |company|
             corporation.companies.delete(company)
@@ -997,9 +1018,8 @@ module Engine
                 G18Africa::Step::Track,
                 Engine::Step::Token,
                 Engine::Step::Route,
-                Engine::Step::Dividend,
-                Engine::Step::DiscardTrain,
-                Engine::Step::BuyTrain,
+                G18Africa::Step::Dividend,
+                G18Africa::Step::BuyTrain,
           ], round_num: round_num)
         end
 

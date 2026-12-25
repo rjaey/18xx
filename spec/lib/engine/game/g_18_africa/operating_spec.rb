@@ -110,11 +110,24 @@ module Engine
             process('buy_train', mf, train: @train.id, price: @train.price)
           end
 
+          it 'allows only one train from the Bank per Operating Round' do
+            expect(step.buyable_trains(mf).select { |t| t.owner == game.depot }).to be_empty
+          end
+
           it 'values a Variable City by the best Non-Variable City on the route' do
             process('pass', mf)
             advance until current == mf && second_operating_round?
             run_marrakech_casablanca(@train)
             expect(step.total_revenue).to eq(60)
+          end
+
+          it 'moves the Share Price by the revenue relative to the Market Value' do
+            process('pass', mf)
+            advance until current == mf && second_operating_round?
+            run_marrakech_casablanca(@train)
+            price = mf.share_price.price
+            process('dividend', mf, kind: 'payout')
+            expect(mf.share_price.price).to be > price
           end
 
           it 'adds 20 to Cities in a Boom' do
@@ -147,6 +160,64 @@ module Engine
             expect(game.log.map(&:message)).to include(
               'MF runs a 2 train for £100: D5-D3: Marrakech £40 (+£20 Boom), Casablanca £60 (Marrakech £40 + £20)'
             )
+          end
+
+          it 'sells a train back to the Bank for its resale price' do
+            cash = mf.cash
+            process('sell_train', mf, train: @train.id, price: @train.salvage)
+            expect(mf.cash).to eq(cash + 180)
+            expect(game.depot.discarded).to include(@train)
+          end
+        end
+
+        describe 'dividend movement' do
+          let(:dividend_step) { G18Africa::Step::Dividend.new(game, game.round) }
+
+          before { start_mf }
+
+          it 'follows the half/double/triple/quadruple thresholds' do
+            value = mf.share_price.price
+            expect(dividend_step.share_price_change(mf, 0)).to eq(share_direction: :left, share_times: 1)
+            expect(dividend_step.share_price_change(mf, (value / 2) - 1)).to eq({})
+            expect(dividend_step.share_price_change(mf, value)).to eq(share_direction: :right, share_times: 1)
+            expect(dividend_step.share_price_change(mf, 2 * value)).to eq(share_direction: :right, share_times: 2)
+            expect(dividend_step.share_price_change(mf, 3 * value)).to eq(share_direction: :right, share_times: 3)
+            expect(dividend_step.share_price_change(mf, 5 * value)).to eq(share_direction: :right, share_times: 4)
+          end
+        end
+
+        describe 'train availability' do
+          it 'makes all trains available after the last 4E is bought' do
+            depot = game.depot
+            buyer = game.corporations.first
+            game.bank.spend(20_000 - game.bank.cash, buyer) if game.bank.cash < 20_000
+            until depot.upcoming.none? { |t| t.name == '4E' }
+              train = depot.upcoming.first
+              game.buy_train(buyer, train, :free)
+              game.phase.buying_train!(buyer, train, depot)
+              buyer.trains.clear
+            end
+            expect(game.phase.name).to eq('All')
+            expect(depot.depot_trains.map(&:name).uniq).to include('3+3', '3+3T', '4+4+4E', '4+4+4T')
+          end
+        end
+
+        describe 'Managed Company' do
+          it 'falls back three spaces without a train' do
+            reach_first_stock_round
+            player = current
+            cards = game.companies.select { |c| c.type == :share && c.id.start_with?('MF_') }.first(3)
+            cards.each do |card|
+              game.remove_card(card)
+              player.hand << card
+              process('buy_company', player, company: card.id, price: card.value)
+            end
+            expect(mf.managed?).to be(true)
+            process('pass', current) while game.round.is_a?(Engine::Round::Stock)
+
+            expect(mf.share_price.price).to eq(76)
+            advance while current == mf && game.operating_round_number == 1
+            expect(mf.share_price.price).to eq(64)
           end
         end
 
