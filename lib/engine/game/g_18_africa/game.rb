@@ -11,6 +11,7 @@ require_relative 'step/buy_sell_certificates'
 require_relative 'step/dividend'
 require_relative 'step/buy_train'
 require_relative 'step/track'
+require_relative 'step/corporate_stock'
 require_relative '../base'
 
 module Engine
@@ -810,6 +811,37 @@ module Engine
           clear_graph
         end
 
+        def final_share_value(corporation)
+          corporation.share_price.price + share_value_additions(corporation).sum
+        end
+
+        def share_value_additions(corporation)
+          owned_shares = corporation.corporate_shares.sum { |s| s.corporation.share_price.price * s.num_shares }
+          owned_privates = corporation.companies.select { |c| c.type == :private }.sum(&:value)
+          trains = corporation.trains.sum(&:price)
+          [(owned_shares + owned_privates).div(10), trains.div(20)]
+        end
+
+        def status_str(corporation)
+          return unless corporation.floated?
+
+          holdings, trains = share_value_additions(corporation)
+          parts = [format_currency(corporation.share_price.price)]
+          parts << "#{format_currency(holdings)} holdings" if holdings.positive?
+          parts << "#{format_currency(trains)} trains" if trains.positive?
+          str = "Share value: #{format_currency(final_share_value(corporation))}"
+          parts.size > 1 ? "#{str} (#{parts.join(' + ')})" : str
+        end
+
+        def player_value(player)
+          player.cash + player.companies.sum(&:value) +
+            player.shares.sum { |s| s.num_shares * share_value_for_score(s.corporation) }
+        end
+
+        def share_value_for_score(corporation)
+          corporation.floated? ? final_share_value(corporation) : CORPORATION_PRICES[corporation.id]
+        end
+
         def show_map_legend?
           true
         end
@@ -1020,6 +1052,8 @@ module Engine
                 Engine::Step::Route,
                 G18Africa::Step::Dividend,
                 G18Africa::Step::BuyTrain,
+                G18Africa::Step::CorporateSellShares,
+                G18Africa::Step::CorporateBuyShares,
           ], round_num: round_num)
         end
 
