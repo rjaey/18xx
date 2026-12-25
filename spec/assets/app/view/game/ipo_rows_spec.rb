@@ -24,7 +24,7 @@ describe View::Game::IpoRows do
   describe '18Africa Bank Discard' do
     before do
       reach_first_stock_round
-      advance while game.turn == 1
+      advance_to_second_stock_round
       advance
     end
 

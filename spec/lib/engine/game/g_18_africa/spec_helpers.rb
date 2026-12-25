@@ -48,12 +48,30 @@ module G18AfricaSpecHelpers
     game.bank.spend(funds, corporation) if funds.positive?
   end
 
+  def play_concession_auction
+    while game.round.is_a?(Engine::Game::G18Africa::Round::ConcessionAuction)
+      if step.actions(current).include?('choose')
+        process('choose', current, choice: step.choices.keys.first)
+      elsif step.auctioning
+        process('pass', current)
+      else
+        process('bid', current, company: game.concession_right.id, price: 0)
+      end
+    end
+  end
+
   def advance
+    return play_concession_auction if game.round.is_a?(Engine::Game::G18Africa::Round::ConcessionAuction)
+
     process('pass', current)
   end
 
   def finish_first_stock_round
     process('pass', current) while game.round.is_a?(Engine::Round::Stock)
+  end
+
+  def advance_to_second_stock_round
+    advance until game.round.stock? && game.turn == 2
   end
 
   def seed_with(*corporation_ids, players: %w[a b c])
