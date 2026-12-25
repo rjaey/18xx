@@ -26,6 +26,12 @@ module Engine
             expect(step).not_to be_a(G18Africa::Step::Track)
           end
 
+          it 'pays the Connection Bonus for a newly connected City' do
+            cash = mf.cash
+            lay(mf, 'D5', '115', [3])
+            expect(mf.cash).to eq(cash + 20)
+          end
+
           it 'requires further yellow tiles to continue from the previous one' do
             lay(mf, 'D5', '115', [0])
             expect(step).to be_a(G18Africa::Step::Track)
@@ -97,6 +103,119 @@ module Engine
             end
             expect(step).to be_a(G18Africa::Step::Track)
             expect(step.get_tile_lay(csar)[:lay]).to be(true)
+          end
+        end
+
+        context 'with both Companies of Pretoria & Johannesburg (M32)' do
+          let(:game) { Engine::Game::G18Africa::Game.new(players, id: seed_with('CSAR', 'NZA')) }
+          let(:csar) { game.corporation_by_id('CSAR') }
+          let(:nza) { game.corporation_by_id('NZA') }
+          let(:m32) { game.hex_by_id('M32') }
+
+          before { reach_first_stock_round }
+
+          it 'reserves the hex, and the free City once the other Company has started' do
+            expect(m32.tile.cities.flat_map(&:reservations).compact).to be_empty
+            expect(m32.tile.reservations).to eq([csar, nza])
+
+            start_with_director(csar)
+            other = (game.corporations - [csar, nza]).first
+            city = m32.tile.cities.find { |c| c.tokens.compact.empty? }
+
+            expect(m32.tile.reservations).to eq([nza])
+            expect(city.reserved_by?(nza)).to be(true)
+            game.bank.spend(500, other)
+            expect(city.tokenable?(other, tokens: other.find_token_by_type)).to be(false)
+          end
+
+          it 'lets the Company that lays #10 choose its City first' do
+            start_with_director(csar)
+            start_with_director(nza)
+            finish_first_stock_round
+            process('pass', current) until current == csar
+
+            lay(csar, 'M32', '10', [])
+            expect(step).to be_a(Engine::Step::HomeToken)
+            expect(game.round.pending_tokens.map { |p| p[:entity] }).to eq([csar, nza])
+
+            cities = m32.tile.cities
+            process('place_token', csar, city: cities[1].id, slot: 0, tokener: csar.id)
+            process('place_token', nza, city: cities[0].id, slot: 0, tokener: nza.id)
+            expect(cities[1].tokened_by?(csar)).to be(true)
+            expect(cities[0].tokened_by?(nza)).to be(true)
+          end
+
+          it 'shows the Company yet to start in the free City, also on upgraded tiles' do
+            start_with_director(csar)
+            finish_first_stock_round
+            process('pass', current) until current == csar
+            nza_city = -> { m32.tile.cities.find { |c| c.reserved_by?(nza) } }
+            expect(nza_city.call.tokens.compact).to be_empty
+
+            lay(csar, 'M32', '10', [])
+            expect(nza_city.call).to be_nil
+            process('place_token', csar, city: m32.tile.cities[1].id, slot: 0, tokener: csar.id)
+            expect(nza_city.call).to eq(m32.tile.cities[0])
+            expect(game.render_hex_reservation?(nza)).to be(false)
+
+            process('pass', current) while current == csar
+            game.buy_train(csar, game.depot.upcoming.first, :free)
+            advance until current == csar && step.is_a?(G18Africa::Step::Track)
+            tile = game.tiles.find { |t| t.name == '35' }
+            process('lay_tile', csar, hex: 'M32', tile: tile.id, rotation: 3)
+            city = nza_city.call
+            expect(city).not_to be_nil
+            expect(city.tokens.compact).to be_empty
+
+            process('pass', current) until game.round.is_a?(Engine::Round::Stock) || !game.round.operating?
+            advance until game.round.is_a?(Engine::Round::Stock)
+            start_with_director(nza)
+            expect(city.tokened_by?(nza)).to be(true)
+            expect(m32.tile.cities.flat_map(&:reservations).compact).to be_empty
+          end
+
+          it 'lets a Company choose its City when track was laid before it started' do
+            tile = game.tiles.find { |t| t.name == '10' }
+            m32.lay(tile)
+            start_with_director(csar)
+            expect(step).to be_a(Engine::Step::HomeToken)
+
+            city = m32.tile.cities[1]
+            process('place_token', csar, city: city.id, slot: 0, tokener: csar.id)
+            expect(city.tokened_by?(csar)).to be(true)
+
+            start_with_director(nza)
+            expect(m32.tile.cities[0].tokened_by?(nza)).to be(true)
+          end
+        end
+
+        context 'when upgrading a connected double City' do
+          let(:game) { Engine::Game::G18Africa::Game.new(players, id: seed_with('CSAR')) }
+          let(:csar) { game.corporation_by_id('CSAR') }
+          let(:m32) { game.hex_by_id('M32') }
+
+          before do
+            m32.lay(game.tiles.find { |t| t.name == '10' })
+            reach_first_stock_round
+            start_with_director(csar)
+            process('place_token', csar, city: m32.tile.cities[0].id, slot: 0, tokener: csar.id)
+            game.buy_train(csar, game.depot.upcoming.first, :free)
+            finish_first_stock_round
+            process('pass', current) until current == csar
+          end
+
+          it 'pays no Connection Bonus when #35 renumbers its Cities' do
+            game.instance_variable_set(:@connected_cities, [['M32', 'city', 0]])
+            allow(game).to receive(:connected_city_keys) do
+              m32.tile.cities.select { |c| c.tokened_by?(csar) }.map { |c| game.node_key(c) }
+            end
+            cash = csar.cash
+
+            tile = game.tiles.find { |t| t.name == '35' }
+            process('lay_tile', csar, hex: 'M32', tile: tile.id, rotation: 3)
+            expect(m32.tile.cities[1].tokened_by?(csar)).to be(true)
+            expect(csar.cash).to eq(cash)
+            expect(game.log.map(&:message).grep(/Connection Bonus/)).to be_empty
           end
         end
 

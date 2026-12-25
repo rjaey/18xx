@@ -51,8 +51,11 @@ module Engine
 
         MAX_DECK_PURCHASES = 3
 
+        VARIABLE_CITY_DEFAULT = 20
+
         CAPITALIZATION = :incremental
         HOME_TOKEN_TIMING = :float
+        TOKEN_PLACEMENT_ON_TILE_LAY_ENTITY = :owner
         MUST_BUY_TRAIN = :never
         TRACK_RESTRICTION = :semi_restrictive
 
@@ -181,13 +184,66 @@ module Engine
 
         def setup
           remove_home_reservations(@removals)
+          reserve_double_city_hexes
           mark_commodities
+          @connected_cities = connected_city_keys
         end
 
         def decorate_marker(icon)
           return unless CONCESSIONS.key?(icon.name.split('-').first.upcase)
 
           { shape: :none }
+        end
+
+        DOUBLE_CITY_HEXES = %w[J21 M32].freeze
+
+        def update_double_city_reservations
+          DOUBLE_CITY_HEXES.each do |id|
+            hex = hex_by_id(id)
+            tile = hex.tile
+            waiting = tile.reservations
+            tile.cities.each { |city| waiting.each { |corporation| city.reservations.delete(corporation) } }
+            next if waiting.size != 1 || pending_token_on?(hex)
+
+            free = tile.cities.select { |city| city.tokens.compact.empty? }
+            free.first.add_reservation!(waiting.first) if free.size == 1
+          end
+        end
+
+        def pending_token_on?(hex)
+          @round.respond_to?(:pending_tokens) && @round.pending_tokens.any? { |p| p[:hexes].include?(hex) }
+        end
+
+        def action_processed(action)
+          super
+          update_double_city_reservations
+        end
+
+        def render_hex_reservation?(corporation)
+          hex_by_id(corporation.coordinates).tile.cities.none? { |city| city.reserved_by?(corporation) }
+        end
+
+        def place_home_token(corporation)
+          return super unless DOUBLE_CITY_HEXES.include?(corporation.coordinates)
+          return if corporation.tokens.first&.used
+
+          hex = hex_by_id(corporation.coordinates)
+          tile = hex.tile
+          free = tile.cities.select { |city| city.tokens.compact.empty? }
+          token = corporation.find_token_by_type
+          tile.reservations.delete(corporation)
+
+          if !tile.paths.empty? && free.size > 1
+            @log << "#{corporation.name} must choose a City in #{hex.location_name} for its home token"
+            @round.pending_tokens << { entity: corporation, hexes: [hex], token: token }
+            @round.clear_cache!
+            return
+          end
+
+          city = free.find { |c| c.index == corporation.city } || free.first
+          @log << "#{corporation.name} places a token on #{hex.name}"
+          city.place_token(corporation, token)
+          clear_graph
         end
 
         HOME_CITY_NAMES = {
@@ -419,6 +475,41 @@ module Engine
           (@players.rotate(index + 1) + companies).find { |h| candidates.include?(h) }
         end
 
+        def variable_city?(stop)
+          stop.city? && VARIABLE_CITY_MODIFIERS.key?(stop.hex.id)
+        end
+
+        def private_usable?(corporation, sym)
+          company = company_by_id(sym)
+          return false if !company || company.closed? || used_private_ability?(sym)
+
+          owner = company.owner
+          owner == corporation || (owner&.player? && corporation.player == owner)
+        end
+
+        def used_private_ability?(sym)
+          (@used_private_abilities || []).include?(sym)
+        end
+
+        def use_private_ability!(sym, user)
+          @used_private_abilities = (@used_private_abilities || []) + [sym]
+          company = company_by_id(sym)
+          company.desc = 'Ability used.'
+          @log << "#{user.name} uses the ability of #{company.name}"
+        end
+
+        def upgrade_cost(tile, hex, entity, spender)
+          cost = super
+          return cost if !@round.respond_to?(:free_river) || !@round.free_river
+
+          river = tile.upgrades.select(&:water?).sum(&:cost)
+          return cost unless river.positive?
+
+          @round.free_river = false
+          use_private_ability!('P4', entity)
+          cost - river
+        end
+
         def yellow_town_to_city_upgrade?(from, to)
           from.color == :yellow && from.towns.one? && from.cities.empty? &&
             to.color == :green && to.cities.one? && to.towns.empty?
@@ -430,8 +521,44 @@ module Engine
           super
         end
 
+        def connected_city_keys
+          parent = {}
+          find = lambda do |k|
+            parent[k] ||= k
+            root = k
+            root = parent[root] until parent[root] == root
+            parent[k] = root
+          end
+          union = ->(a, b) { parent[find.call(a)] = find.call(b) }
+
+          cities = []
+          @hexes.each do |hex|
+            hex.tile.cities.each { |city| cities << city }
+            hex.tile.paths.each do |path|
+              keys = path.exits.map { |edge| edge_key(hex, edge) }
+              keys.concat(path.nodes.map { |node| node_key(node) })
+              keys << [hex.id, :junction] if path.junction
+              keys.each_cons(2) { |a, b| union.call(a, b) }
+            end
+          end
+
+          by_component = cities.group_by { |city| find.call(node_key(city)) }
+          by_component.values.select { |group| group.size > 1 }.flatten.map { |city| node_key(city) }
+        end
+
+        def edge_key(hex, edge)
+          neighbor = hex.neighbors[edge]
+          return [hex.id, edge] unless neighbor
+
+          [[hex.id, edge], [neighbor.id, hex.invert(edge)]].min
+        end
+
         def node_key(node)
           [node.hex.id, node.type, node.index]
+        end
+
+        def city_for_key(key)
+          hex_by_id(key[0]).tile.cities.find { |city| city.index == key[2] }
         end
 
         def reachable_city_keys(entity, include_pending: true)
@@ -440,6 +567,36 @@ module Engine
           pending_hexes = @round.pending_tokens.select { |p| p[:entity] == entity }.flat_map { |p| p[:hexes] }
           pending_keys = pending_hexes.flat_map { |h| h.tile.cities.map { |c| node_key(c) } }
           include_pending ? (keys + pending_keys).uniq : keys - pending_keys
+        end
+
+        def remap_connected_cities(hex, city_map)
+          remapped = city_map.filter_map do |old_city, new_city|
+            old_key = [hex.id, old_city.type, old_city.index]
+            [hex.id, new_city.type, new_city.index] if new_city && @connected_cities.include?(old_key)
+          end
+          @connected_cities = @connected_cities.reject { |key| key[0] == hex.id } + remapped
+        end
+
+        def check_connection_bonus(entity, hex, town_upgrade: false)
+          now = connected_city_keys
+          newly = now - @connected_cities
+          @connected_cities |= now
+          return if newly.empty?
+
+          reachable = reachable_city_keys(entity)
+          newly.each do |key|
+            city = city_for_key(key)
+            name = city.hex.location_name || city.hex.id
+            if town_upgrade && key[0] == hex.id
+              @log << "#{name} was upgraded from a Town and gives no Connection Bonus"
+            elsif !reachable.include?(key)
+              @log << "#{name} is connected but #{entity.name} cannot reach it: its Connection Bonus is lost"
+            else
+              amount = variable_city?(city) ? VARIABLE_CITY_DEFAULT : city.max_revenue
+              @bank.spend(amount, entity) if amount.positive?
+              @log << "#{entity.name} receives a Connection Bonus of #{format_currency(amount)} for #{name}"
+            end
+          end
         end
 
         ROUND_TITLES = {
@@ -604,6 +761,16 @@ module Engine
 
         def add_sticky_icon(hex_id, image)
           hex_by_id(hex_id).tile.icons << Part::Icon.new("18_africa/#{image}", nil, true, nil, true, large: true)
+        end
+
+        def reserve_double_city_hexes
+          DOUBLE_CITY_HEXES.each do |id|
+            tile = hex_by_id(id).tile
+            tile.cities.each do |city|
+              city.reservations.compact.each { |corporation| tile.reservations << corporation }
+              city.remove_all_reservations!
+            end
+          end
         end
 
         def setup_corporation_prices
