@@ -8,6 +8,7 @@ require_relative 'player'
 require_relative 'step/card_selection'
 require_relative 'step/initial_auction'
 require_relative 'step/buy_sell_certificates'
+require_relative 'step/track'
 require_relative '../base'
 
 module Engine
@@ -418,6 +419,29 @@ module Engine
           (@players.rotate(index + 1) + companies).find { |h| candidates.include?(h) }
         end
 
+        def yellow_town_to_city_upgrade?(from, to)
+          from.color == :yellow && from.towns.one? && from.cities.empty? &&
+            to.color == :green && to.cities.one? && to.towns.empty?
+        end
+
+        def upgrades_to?(from, to, special = false, selected_company: nil)
+          return true if yellow_town_to_city_upgrade?(from, to)
+
+          super
+        end
+
+        def node_key(node)
+          [node.hex.id, node.type, node.index]
+        end
+
+        def reachable_city_keys(entity, include_pending: true)
+          clear_graph_for_entity(entity)
+          keys = graph_for_entity(entity).connected_nodes(entity).keys.select(&:city?).map { |c| node_key(c) }
+          pending_hexes = @round.pending_tokens.select { |p| p[:entity] == entity }.flat_map { |p| p[:hexes] }
+          pending_keys = pending_hexes.flat_map { |h| h.tile.cities.map { |c| node_key(c) } }
+          include_pending ? (keys + pending_keys).uniq : keys - pending_keys
+        end
+
         ROUND_TITLES = {
           'Draft' => 'Certificate Selection',
           'Auction' => 'Initial Auction',
@@ -540,13 +564,13 @@ module Engine
 
         def operating_round(round_num)
           Round::Operating.new(self, [
-            Engine::Step::HomeToken,
-            Engine::Step::Track,
-            Engine::Step::Token,
-            Engine::Step::Route,
-            Engine::Step::Dividend,
-            Engine::Step::DiscardTrain,
-            Engine::Step::BuyTrain,
+                Engine::Step::HomeToken,
+                G18Africa::Step::Track,
+                Engine::Step::Token,
+                Engine::Step::Route,
+                Engine::Step::Dividend,
+                Engine::Step::DiscardTrain,
+                Engine::Step::BuyTrain,
           ], round_num: round_num)
         end
 
