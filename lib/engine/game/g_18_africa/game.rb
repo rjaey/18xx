@@ -53,6 +53,8 @@ module Engine
 
         VARIABLE_CITY_DEFAULT = 20
 
+        TOWN_END_TRAINS = %w[3+3T 4+4+4T].freeze
+
         CAPITALIZATION = :incremental
         HOME_TOKEN_TIMING = :float
         TOKEN_PLACEMENT_ON_TILE_LAY_ENTITY = :owner
@@ -479,6 +481,35 @@ module Engine
           stop.city? && VARIABLE_CITY_MODIFIERS.key?(stop.hex.id)
         end
 
+        def stop_value(stop, route)
+          stop.route_revenue(route.phase, route.train)
+        end
+
+        def variable_city_value(stop, route)
+          _, best = best_non_variable_city(route)
+          best ? best + VARIABLE_CITY_MODIFIERS[stop.hex.id] : VARIABLE_CITY_DEFAULT
+        end
+
+        def best_non_variable_city(route)
+          route.visited_stops
+               .select { |s| s.city? && !variable_city?(s) }
+               .map { |s| [s, stop_value(s, route)] }
+               .max_by { |_, value| value }
+        end
+
+        def revenue_for(route, stops)
+          value = stops.sum { |stop| variable_city?(stop) ? variable_city_value(stop, route) : stop_value(stop, route) }
+          (value * (route.train.multiplier || 1)) + route_bonus(route)
+        end
+
+        def route_bonus(route)
+          route_bonuses(route).sum { |_, amount| amount }
+        end
+
+        def route_bonuses(route)
+          transcontinental_bonuses(route)
+        end
+
         def private_usable?(corporation, sym)
           company = company_by_id(sym)
           return false if !company || company.closed? || used_private_ability?(sym)
@@ -508,6 +539,48 @@ module Engine
           @round.free_river = false
           use_private_ability!('P4', entity)
           cost - river
+        end
+
+        def transcontinental_bonuses(route)
+          hexes = route.all_hexes.map(&:id)
+          TRANSCONTINENTAL_BONUSES.filter_map do |bonus|
+            next unless (bonus[:hexes] - hexes).empty?
+
+            ["#{bonus[:hexes].map { |hex| LOCATION_NAMES[hex] }.join(' - ')} Transcontinental", bonus[:bonus]]
+          end
+        end
+
+        def revenue_str(route)
+          stops = route.stops.map { |stop| stop_revenue_str(stop, route) }
+          str = "#{route.hexes.map(&:name).join('-')}: #{stops.join(', ')}"
+          multiplier = route.train.multiplier || 1
+          str += " x#{multiplier}" if multiplier > 1
+          route_bonuses(route).each { |name, amount| str += " + #{format_currency(amount)} #{name}" }
+          str
+        end
+
+        def stop_revenue_str(stop, route)
+          name = stop.hex.location_name || stop.hex.name
+          if variable_city?(stop)
+            value = variable_city_value(stop, route)
+            best, best_value = best_non_variable_city(route)
+            return "#{name} #{format_currency(value)}" unless best
+
+            modifier = format_currency(VARIABLE_CITY_MODIFIERS[stop.hex.id])
+            return "#{name} #{format_currency(value)} (#{best.hex.location_name || best.hex.name} "\
+                   "#{format_currency(best_value)} + #{modifier})"
+          end
+
+          "#{name} #{format_currency(stop_value(stop, route))}"
+        end
+
+        def check_other(route)
+          visited = route.visited_stops
+          raise GameError, 'Route must include at least two Cities' if visited.count(&:city?) < 2
+          return if TOWN_END_TRAINS.include?(route.train.name)
+          return if visited.first.city? && visited.last.city?
+
+          raise GameError, 'Route must start and end in a City'
         end
 
         def yellow_town_to_city_upgrade?(from, to)
@@ -597,6 +670,44 @@ module Engine
               @log << "#{entity.name} receives a Connection Bonus of #{format_currency(amount)} for #{name}"
             end
           end
+        end
+
+        def show_map_legend?
+          true
+        end
+
+        def map_legends
+          %i[transcontinental_legend]
+        end
+
+        def transcontinental_legend(font_color, _yellow, green, _brown, _gray, _red, action_processor: nil)
+          cell_style = {
+            border: '1px solid',
+            color: font_color,
+            'font-weight': 'bold',
+            'text-align': 'center',
+            'vertical-align': 'middle',
+            height: '33px',
+            padding: '0 0.5rem',
+          }
+          rows = TRANSCONTINENTAL_BONUSES.map do |bonus|
+            route = bonus[:hexes].map { |hex| "#{LOCATION_NAMES[hex]} (#{hex})" }.join(' ⟷ ')
+            [
+              { text: route, props: { style: cell_style } },
+              { text: format_currency(bonus[:bonus]), props: { style: cell_style } },
+            ]
+          end
+
+          [
+            { style: { margin: '0.5rem 0 0.5rem 0', border: '1px solid', borderCollapse: 'collapse' } },
+            [
+              {
+                text: 'Transcontinental Routes',
+                props: { attrs: { colspan: 2 }, style: { **cell_style, backgroundColor: green, color: 'black' } },
+              },
+            ],
+            *rows,
+          ]
         end
 
         ROUND_TITLES = {
