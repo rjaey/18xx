@@ -51,8 +51,15 @@ module Engine
 
         MAX_DECK_PURCHASES = 3
 
+        ECONOMY_NAMES = { boom: 'Boom', recovery: 'Recovery', recession: 'Recession', depression: 'Depression' }.freeze
+        ECONOMY_CITY_DELTA = { boom: 20, recovery: 0, recession: -10, depression: -20 }.freeze
+        ECONOMY_TOWN_DELTA = { boom: 0, recovery: 0, recession: -10, depression: -20 }.freeze
+        BOND_PAYOUT = { boom: 10, recovery: 15, recession: 30, depression: 40 }.freeze
+        FIXED_RECOVERY_ORS = 2
+
         VARIABLE_CITY_DEFAULT = 20
 
+        ECONOMY_PROOF_TRAINS = %w[3+3T].freeze
         TOWN_END_TRAINS = %w[3+3T 4+4+4T].freeze
 
         CAPITALIZATION = :incremental
@@ -477,28 +484,118 @@ module Engine
           (@players.rotate(index + 1) + companies).find { |h| candidates.include?(h) }
         end
 
+        def bank_pool_certificates
+          @share_pool.shares.size + @bank.companies.count { |c| c.type == :private }
+        end
+
+        def economy
+          economy_for(operating_round_number)
+        end
+
+        def economy_for(or_number)
+          return :recovery if or_number <= FIXED_RECOVERY_ORS
+
+          case bank_pool_certificates
+          when 0 then :boom
+          when 1..2 then :recovery
+          when 3..6 then :recession
+          else :depression
+          end
+        end
+
+        def displayed_or_number
+          @round&.operating? ? operating_round_number : operating_round_number + 1
+        end
+
+        def displayed_economy
+          economy_for(displayed_or_number)
+        end
+
+        def economy_description
+          reason =
+            if displayed_or_number <= FIXED_RECOVERY_ORS
+              "fixed in ORs 1-#{FIXED_RECOVERY_ORS}"
+            else
+              "#{bank_pool_certificates} in Bank Pool"
+            end
+          "Economy: #{ECONOMY_NAMES[displayed_economy]} (#{reason})"
+        end
+
+        def round_phase_string
+          "#{super} - #{economy_description}"
+        end
+
+        def economy_name
+          ECONOMY_NAMES[economy]
+        end
+
+        def operating_round_number
+          @operating_round_number || 0
+        end
+
+        def new_operating_round(round_num = 1)
+          @operating_round_number = operating_round_number + 1
+          super
+        end
+
+        def payout_companies(ignore: [])
+          super
+          payout_bonds
+          depression_price_drop if economy == :depression
+        end
+
+        def payout_bonds
+          amount = BOND_PAYOUT[economy]
+          (@players + @corporations).each do |owner|
+            bonds = owner.companies.count { |c| c.type == :bond }
+            next if bonds.zero?
+
+            @bank.spend(amount * bonds, owner)
+            @log << "#{owner.name} collects #{format_currency(amount * bonds)} from #{bonds} Bond(s) "\
+                    "(#{economy_name})"
+          end
+        end
+
+        def depression_price_drop
+          @log << 'Depression: every Share Price marker moves back one space'
+          @corporations.select(&:floated?).each do |corporation|
+            old_price = corporation.share_price
+            @stock_market.move_left(corporation)
+            log_share_price(corporation, old_price)
+          end
+          close_corporations_in_close_cell!
+        end
+
         def variable_city?(stop)
           stop.city? && VARIABLE_CITY_MODIFIERS.key?(stop.hex.id)
         end
 
-        def stop_value(stop, route)
-          stop.route_revenue(route.phase, route.train)
+        def stop_value(stop, route, current_economy)
+          [stop.route_revenue(route.phase, route.train) + economy_delta(stop, route, current_economy), 0].max
         end
 
-        def variable_city_value(stop, route)
-          _, best = best_non_variable_city(route)
+        def economy_delta(stop, route, current_economy)
+          delta = stop.city? ? ECONOMY_CITY_DELTA[current_economy] : ECONOMY_TOWN_DELTA[current_economy]
+          delta.negative? && ECONOMY_PROOF_TRAINS.include?(route.train.name) ? 0 : delta
+        end
+
+        def variable_city_value(stop, route, current_economy)
+          _, best = best_non_variable_city(route, current_economy)
           best ? best + VARIABLE_CITY_MODIFIERS[stop.hex.id] : VARIABLE_CITY_DEFAULT
         end
 
-        def best_non_variable_city(route)
+        def best_non_variable_city(route, current_economy)
           route.visited_stops
                .select { |s| s.city? && !variable_city?(s) }
-               .map { |s| [s, stop_value(s, route)] }
+               .map { |s| [s, stop_value(s, route, current_economy)] }
                .max_by { |_, value| value }
         end
 
         def revenue_for(route, stops)
-          value = stops.sum { |stop| variable_city?(stop) ? variable_city_value(stop, route) : stop_value(stop, route) }
+          current_economy = economy
+          value = stops.sum do |stop|
+            variable_city?(stop) ? variable_city_value(stop, route, current_economy) : stop_value(stop, route, current_economy)
+          end
           (value * (route.train.multiplier || 1)) + route_bonus(route)
         end
 
@@ -551,7 +648,8 @@ module Engine
         end
 
         def revenue_str(route)
-          stops = route.stops.map { |stop| stop_revenue_str(stop, route) }
+          current_economy = economy
+          stops = route.stops.map { |stop| stop_revenue_str(stop, route, current_economy) }
           str = "#{route.hexes.map(&:name).join('-')}: #{stops.join(', ')}"
           multiplier = route.train.multiplier || 1
           str += " x#{multiplier}" if multiplier > 1
@@ -559,11 +657,11 @@ module Engine
           str
         end
 
-        def stop_revenue_str(stop, route)
+        def stop_revenue_str(stop, route, current_economy)
           name = stop.hex.location_name || stop.hex.name
           if variable_city?(stop)
-            value = variable_city_value(stop, route)
-            best, best_value = best_non_variable_city(route)
+            value = variable_city_value(stop, route, current_economy)
+            best, best_value = best_non_variable_city(route, current_economy)
             return "#{name} #{format_currency(value)}" unless best
 
             modifier = format_currency(VARIABLE_CITY_MODIFIERS[stop.hex.id])
@@ -571,7 +669,12 @@ module Engine
                    "#{format_currency(best_value)} + #{modifier})"
           end
 
-          "#{name} #{format_currency(stop_value(stop, route))}"
+          value = stop_value(stop, route, current_economy)
+          delta = economy_delta(stop, route, current_economy)
+          return "#{name} #{format_currency(value)}" if delta.zero?
+
+          sign = delta.positive? ? '+' : '-'
+          "#{name} #{format_currency(value)} (#{sign}#{format_currency(delta.abs)} #{ECONOMY_NAMES[current_economy]})"
         end
 
         def check_other(route)
@@ -672,12 +775,70 @@ module Engine
           end
         end
 
+        def close_corporation(corporation, quiet: false)
+          corporation.companies.dup.each do |company|
+            corporation.companies.delete(company)
+            company.owner = @bank
+            @bank.companies << company
+          end
+          corporation.corporate_shares.dup.each do |share|
+            @share_pool.transfer_shares(share.to_bundle, @share_pool, allow_president_change: false)
+          end
+          @companies.select { |c| share_card?(c) && c.id.start_with?("#{corporation.id}_") }.each { |c| remove_card(c) }
+          super
+          clear_graph
+        end
+
         def show_map_legend?
           true
         end
 
         def map_legends
-          %i[transcontinental_legend]
+          %i[economy_legend transcontinental_legend]
+        end
+
+        ECONOMY_POOL_RANGES = { boom: '0', recovery: '1-2', recession: '3-6', depression: '7+' }.freeze
+
+        def economy_delta_str(value)
+          return 'printed' if value.zero?
+
+          "#{value.positive? ? '+' : '-'}#{format_currency(value.abs)}"
+        end
+
+        def economy_legend(font_color, yellow, green, _brown, _gray, _red, action_processor: nil)
+          cell_style = {
+            border: '1px solid',
+            color: font_color,
+            'text-align': 'center',
+            'vertical-align': 'middle',
+            height: '28px',
+            padding: '0 0.5rem',
+          }
+          current = displayed_economy
+          highlight = { **cell_style, backgroundColor: yellow, color: 'black', 'font-weight': 'bold' }
+          header_style = { **cell_style, backgroundColor: green, color: 'black', 'font-weight': 'bold' }
+
+          rows = ECONOMY_NAMES.map do |level, name|
+            style = level == current ? highlight : cell_style
+            [ECONOMY_POOL_RANGES[level], name, economy_delta_str(ECONOMY_CITY_DELTA[level]),
+             economy_delta_str(ECONOMY_TOWN_DELTA[level]), format_currency(BOND_PAYOUT[level])]
+              .map { |text| { text: text, props: { style: style } } }
+          end
+          note_style = { **cell_style, 'text-align': 'left', 'font-size': '80%', padding: '0.2rem 0.5rem' }
+          notes = [
+            "#{economy_description}.",
+            'Shares and Privates in the Bank Pool count; Trains and Bonds do not.',
+            "ORs 1-#{FIXED_RECOVERY_ORS} are always played in Recovery.",
+            'Depression: every Share Price moves back one space at the start of an OR.',
+            'Values never drop below £0. 3+3T trains ignore Recession and Depression.',
+          ].map { |text| [{ text: text, props: { attrs: { colspan: 5 }, style: note_style } }] }
+
+          [
+            { style: { margin: '0.5rem 0 0.5rem 0', border: '1px solid', borderCollapse: 'collapse' } },
+            ['Bank Pool', 'Economy', 'Cities', 'Towns', 'Bonds'].map { |text| { text: text, props: { style: header_style } } },
+            *rows,
+            *notes,
+          ]
         end
 
         def transcontinental_legend(font_color, _yellow, green, _brown, _gray, _red, action_processor: nil)

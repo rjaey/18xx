@@ -31,6 +31,10 @@ module Engine
           game.round.operating? && game.turn == 1 && game.round.round_num == 2
         end
 
+        def advance_to_next_set_of_operating_rounds
+          advance until game.round.operating? && game.turn == 2
+        end
+
         def run_marrakech_casablanca(train)
           pass_until(Engine::Step::Route)
           process('run_routes', mf, routes: [{ 'train' => train.id, 'connections' => [%w[D5 D3]] }])
@@ -43,6 +47,58 @@ module Engine
             ['Cairo (N7) ⟷ Cape Town (K36)', '£80'],
             ['Dakar (B11) ⟷ Dar es Salaam (P23)', '£100'],
           ])
+        end
+
+        describe 'economy display' do
+          it 'shows the fixed Recovery of the first two ORs in the title' do
+            expect(game.round_phase_string).to eq('Phase 2 - Economy: Recovery (fixed in ORs 1-2)')
+          end
+
+          it 'shows the Economy of the next OR during a Stock Round, based on the Bank Pool' do
+            allow(game).to receive(:operating_round_number).and_return(2)
+            allow(game).to receive(:bank_pool_certificates).and_return(4)
+            expect(game.round_phase_string).to eq('Phase 2 - Economy: Recession (4 in Bank Pool)')
+          end
+
+          it 'highlights the Economy in effect in the map legend' do
+            allow(game).to receive(:operating_round_number).and_return(4)
+            allow(game).to receive(:bank_pool_certificates).and_return(0)
+            _props, header, *rows = game.economy_legend('black', 'yellow', 'green', nil, nil, nil)
+            expect(header.map { |cell| cell[:text] }).to eq(['Bank Pool', 'Economy', 'Cities', 'Towns', 'Bonds'])
+            boom = rows.find { |row| row[1][:text] == 'Boom' }
+            recovery = rows.find { |row| row[1][:text] == 'Recovery' }
+            expect(boom.map { |cell| cell[:text] }).to eq(['0', 'Boom', '+£20', 'printed', '£10'])
+            expect(boom.first[:props][:style][:backgroundColor]).to eq('yellow')
+            expect(recovery.first[:props][:style][:backgroundColor]).to be_nil
+          end
+        end
+
+        describe 'economy' do
+          it 'is Recovery in the first two Operating Rounds regardless of the Bank Pool' do
+            start_mf
+            expect(game.operating_round_number).to eq(1)
+            allow(game).to receive(:bank_pool_certificates).and_return(9)
+            expect(game.economy).to eq(:recovery)
+          end
+
+          it 'depends on the number of Shares and Privates in the Bank Pool afterwards' do
+            allow(game).to receive(:operating_round_number).and_return(3)
+            { 0 => :boom, 1 => :recovery, 2 => :recovery, 3 => :recession, 6 => :recession, 7 => :depression }
+              .each do |count, economy|
+                allow(game).to receive(:bank_pool_certificates).and_return(count)
+                expect(game.economy).to eq(economy)
+              end
+          end
+
+          it 'pays Bonds at the start of an Operating Round' do
+            reach_first_stock_round
+            player = current
+            bond = game.bonds_in_bank.first
+            process('buy_company', player, company: bond.id, price: bond.value)
+            cash = player.cash
+            advance while game.turn == 1
+            expect(player.cash).to eq(cash + 30)
+          end
         end
 
         describe 'running trains' do
@@ -61,6 +117,17 @@ module Engine
             expect(step.total_revenue).to eq(60)
           end
 
+          it 'adds 20 to Cities in a Boom' do
+            process('pass', mf)
+            advance until current == mf && second_operating_round?
+            run_marrakech_casablanca(@train)
+            process('dividend', mf, kind: 'withhold')
+            advance_to_next_set_of_operating_rounds
+            expect(game.economy).to eq(:boom)
+            run_marrakech_casablanca(@train)
+            expect(step.total_revenue).to eq(100)
+          end
+
           it 'explains the value of each stop in the log' do
             process('pass', mf)
             advance until current == mf && second_operating_round?
@@ -68,6 +135,29 @@ module Engine
             expect(game.log.map(&:message)).to include(
               'MF runs a 2 train for £60: D5-D3: Marrakech £20, Casablanca £40 (Marrakech £20 + £20)'
             )
+          end
+
+          it 'explains the Economy of each stop in the log' do
+            process('pass', mf)
+            advance until current == mf && second_operating_round?
+            run_marrakech_casablanca(@train)
+            process('dividend', mf, kind: 'withhold')
+            advance_to_next_set_of_operating_rounds
+            run_marrakech_casablanca(@train)
+            expect(game.log.map(&:message)).to include(
+              'MF runs a 2 train for £100: D5-D3: Marrakech £40 (+£20 Boom), Casablanca £60 (Marrakech £40 + £20)'
+            )
+          end
+        end
+
+        describe 'closing' do
+          it 'reduces the certificate limit when a company closes' do
+            start_mf
+            limit = game.cert_limit
+            game.close_corporation(mf)
+            expect(game.cert_limit).to be < limit
+            expect(game.bank_deck + game.bank_discard + game.players.flat_map(&:hand))
+              .not_to(include(have_attributes(id: start_with('MF_'))))
           end
         end
       end
